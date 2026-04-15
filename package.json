@@ -1,0 +1,19 @@
+{
+  "name": "midnight-allowlist-tutorial",
+  "version": "1.0.0",
+  "description": "Tutorial: Anonymous Membership Proofs with Zero-Knowledge on Midnight Network",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "cli": "npx tsx src/cli.ts"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0",
+    "vitest": "^1.6.0",
+    "tsx": "^4.7.0"
+  },
+  "keywords": ["midnight", "zk-proofs", "merkle-tree", "privacy", "allowlist", "compact"],
+  "license": "MIT"
+}

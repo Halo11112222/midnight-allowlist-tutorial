@@ -1,0 +1,178 @@
+pragma language_version 0.30;
+
+import CompactStandardLibrary;
+
+/**
+ * ============================================================================
+ *                    ANONYMOUS MEMBERSHIP PROOF — ALLOWLIST
+ * ============================================================================
+ *
+ * A privacy-preserving allowlist built on Midnight. Members prove they belong
+ * to a set without revealing *which* member they are.
+ *
+ * Architecture:
+ *   - An off-chain Sparse Merkle Tree (depth 20) stores member leaf hashes.
+ *   - The admin publishes the tree root on-chain via `setRoot`.
+ *   - Members call `verifyAndUse` with a ZK proof of their Merkle path.
+ *   - A nullifier prevents the same member from using their proof twice.
+ *
+ * What stays private: the member's secret, leaf hash, Merkle path, and index.
+ * What becomes public: the root, the nullifier, and the fact that the proof
+ * is valid.
+ * ============================================================================
+ */
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  LEDGER STATE  (public, stored on-chain)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Current Merkle root that represents the set of allowed members. */
+export ledger merkle_root: Bytes<32>;
+
+/** Hash of the administrator's secret — only someone who knows the secret
+ *  can call governance circuits (setup, setRoot). */
+export ledger admin_commitment: Bytes<32>;
+
+/** Set of nullifiers already spent — prevents replay attacks. */
+export ledger used_nullifiers: Set<Bytes<32>>;
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  PRIVATE WITNESSES  (inputs only the prover can supply)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** The prover's secret membership token. */
+witness getSecret(): Bytes<32>;
+
+/** Context string (e.g. "vote_v1") — scopes the nullifier so one secret
+ *  can be used in different contexts without collision. */
+witness getContext(): Bytes<32>;
+
+/** 20 sibling hashes forming the Merkle path from leaf to root. */
+witness getSiblings(): Vector<20, Bytes<32>>;
+
+/** 20 booleans: true = current node is the right child at that level. */
+witness getPathIndices(): Vector<20, Boolean>;
+
+/** Administrator secret — only supplied when calling setRoot. */
+witness getAdminSecret(): Bytes<32>;
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  HELPER CIRCUIT
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Hash one level of the Merkle tree.
+ * Uses a domain-separated Poseidon hash: H(tag ‖ left ‖ right).
+ */
+circuit hashLevelNode(isRight: Boolean, current: Bytes<32>, sibling: Bytes<32>): Bytes<32> {
+  if (isRight) {
+    return persistentHash<Vector<3, Bytes<32>>>([
+      pad(32, "allowlist:node:v1"),
+      sibling,
+      current
+    ]);
+  } else {
+    return persistentHash<Vector<3, Bytes<32>>>([
+      pad(32, "allowlist:node:v1"),
+      current,
+      sibling
+    ]);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  ADMINISTRATOR CIRCUITS
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * One-time setup: pins the administrator identity.
+ * @param commitment  hash("allowlist:admin:v1" ‖ adminSecret)
+ */
+export circuit setup(commitment: Bytes<32>): [] {
+  // Prevent re-setup
+  assert(admin_commitment.read() == pad(32, ""), "Admin already configured");
+  admin_commitment.write(disclose(commitment));
+}
+
+/**
+ * Publish a new Merkle root on-chain.
+ * Only the administrator (who knows the secret matching admin_commitment)
+ * may call this.
+ */
+export circuit setRoot(newRoot: Bytes<32>): [] {
+  // Verify admin authority in ZK
+  const derived = persistentHash<Vector<2, Bytes<32>>>([
+    pad(32, "allowlist:admin:v1"),
+    getAdminSecret()
+  ]);
+  assert(derived == admin_commitment.read(), "Not the administrator");
+  merkle_root.write(disclose(newRoot));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  MEMBERSHIP VERIFICATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Prove membership in zero-knowledge and record usage.
+ *
+ * The prover supplies:
+ *   - nullifier  (public) — deterministic hash of (secret, context)
+ *   - secret, siblings, pathIndices  (private witnesses)
+ *
+ * The circuit:
+ *   1. Derives the leaf from the secret.
+ *   2. Recomputes the root by walking up the Merkle path.
+ *   3. Asserts the recomputed root equals the on-chain root.
+ *   4. Asserts the nullifier hasn't been used before, then records it.
+ */
+export circuit verifyAndUse(nullifier: Bytes<32>): [] {
+  // ── 1. Load private witnesses ──
+  const secret = getSecret();
+  const context = getContext();
+  const siblings = getSiblings();
+  const pathIndices = getPathIndices();
+
+  // ── 2. Compute the leaf ──
+  const leaf = persistentHash<Vector<2, Bytes<32>>>([
+    pad(32, "allowlist:leaf:v1"),
+    secret
+  ]);
+
+  // ── 3. Verify the nullifier is correctly derived ──
+  const computedNullifier = persistentHash<Vector<3, Bytes<32>>>([
+    pad(32, "allowlist:nullifier:v1"),
+    secret,
+    context
+  ]);
+  assert(computedNullifier == nullifier, "Nullifier mismatch");
+
+  // ── 4. Walk the Merkle path (depth 20, unrolled) ──
+  const h0  = hashLevelNode(pathIndices[0],  leaf,      siblings[0]);
+  const h1  = hashLevelNode(pathIndices[1],  h0,        siblings[1]);
+  const h2  = hashLevelNode(pathIndices[2],  h1,        siblings[2]);
+  const h3  = hashLevelNode(pathIndices[3],  h2,        siblings[3]);
+  const h4  = hashLevelNode(pathIndices[4],  h3,        siblings[4]);
+  const h5  = hashLevelNode(pathIndices[5],  h4,        siblings[5]);
+  const h6  = hashLevelNode(pathIndices[6],  h5,        siblings[6]);
+  const h7  = hashLevelNode(pathIndices[7],  h6,        siblings[7]);
+  const h8  = hashLevelNode(pathIndices[8],  h7,        siblings[8]);
+  const h9  = hashLevelNode(pathIndices[9],  h8,        siblings[9]);
+  const h10 = hashLevelNode(pathIndices[10], h9,        siblings[10]);
+  const h11 = hashLevelNode(pathIndices[11], h10,       siblings[11]);
+  const h12 = hashLevelNode(pathIndices[12], h11,       siblings[12]);
+  const h13 = hashLevelNode(pathIndices[13], h12,       siblings[13]);
+  const h14 = hashLevelNode(pathIndices[14], h13,       siblings[14]);
+  const h15 = hashLevelNode(pathIndices[15], h14,       siblings[15]);
+  const h16 = hashLevelNode(pathIndices[16], h15,       siblings[16]);
+  const h17 = hashLevelNode(pathIndices[17], h16,       siblings[17]);
+  const h18 = hashLevelNode(pathIndices[18], h17,       siblings[18]);
+  const root = hashLevelNode(pathIndices[19], h18,       siblings[19]);
+
+  // ── 5. Assert root matches on-chain value ──
+  assert(root == merkle_root.read(), "Membership proof invalid");
+
+  // ── 6. Prevent replay ──
+  assert(!used_nullifiers.member(disclose(nullifier)), "Already used");
+  used_nullifiers.insert(disclose(nullifier));
+}
